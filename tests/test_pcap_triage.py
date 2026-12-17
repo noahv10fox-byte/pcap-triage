@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
+import random
 import socket
 import struct
+import sys
 from pathlib import Path
 
 import pytest
@@ -243,8 +247,10 @@ def test_pcapng_truncated_and_bad_blocks() -> None:
     valid = _pcapng([_eth(_ipv4("192.0.2.1", "192.0.2.2", 17, _udp(1, 2, b"")))])
     with pytest.raises(PcapError, match="invalid pcapng block length"):
         parse_capture(valid[:-2])
-    with pytest.raises(PcapError, match="multiple pcapng sections"):
-        parse_capture(valid + valid)
+    # Two concatenated sections are valid pcapng and each section resets the
+    # interface numbering.
+    both = parse_capture(valid + valid)
+    assert len(both.packets) == 2
     bad_bom = bytearray(valid)
     bad_bom[8:12] = b"XXXX"
     with pytest.raises(PcapError, match="byte-order magic"):
@@ -412,3 +418,141 @@ def test_report_roundtrip_uses_base64_marker(tmp_path: Path) -> None:
     capture = parse_capture(base64.b64decode(encoded))
     triage = analyze(capture)
     assert triage.flows[0].packets == 1
+
+
+def test_host_sweep_flag_anomaly_fragmentation_and_extra_cleartext() -> None:
+    packets = [
+        _eth(_ipv4("203.0.113.7", f"198.51.100.{index}", 6, _tcp(30000, 445, 0x02)))
+        for index in range(1, 7)
+    ]
+    packets += [
+        _eth(_ipv4("203.0.113.7", "198.51.100.1", 6, _tcp(30000, 445, 0x00))),
+        _eth(_ipv4("203.0.113.7", "198.51.100.1", 6, _tcp(30000, 445, 0x29))),
+        _eth(_ipv4("203.0.113.7", "198.51.100.1", 6, _tcp(30001, 6379, 0x18, b"AUTH x\r\n"))),
+        _eth(_ipv4("203.0.113.7", "198.51.100.1", 17, _udp(5000, 53, b"\x00" * 12), flags_frag=1)),
+    ]
+    triage = analyze(parse_capture(_pcap(packets)))
+    codes = {finding.code: finding for finding in triage.findings}
+    assert codes["tcp-host-sweep"].severity == "medium"
+    assert "port 445 on 6 hosts" in codes["tcp-host-sweep"].message
+    assert codes["tcp-flag-anomaly"].severity == "medium"
+    assert "null" in codes["tcp-flag-anomaly"].message
+    assert "xmas" in codes["tcp-flag-anomaly"].message
+    assert codes["ip-fragmentation"].severity == "low"
+    assert "1 fragmented IP packets" in codes["ip-fragmentation"].message
+    assert codes["cleartext"].message == "cleartext redis protocol traffic observed"
+
+
+def test_ipv4_first_fragment_and_ipv6_extension_headers() -> None:
+    first_fragment = _eth(
+        _ipv4("192.0.2.1", "192.0.2.2", 6, _tcp(40000, 80, 0x02), flags_frag=0x2000)
+    )
+    decoded = decode_packet(first_fragment, 1)
+    assert decoded is not None
+    assert decoded.protocol == "TCP"
+    assert decoded.dport == 80
+    assert decoded.fragmented is True
+    non_first = _eth(_ipv4("192.0.2.1", "192.0.2.2", 6, b"\x00" * 8, flags_frag=0x0008))
+    decoded_non_first = decode_packet(non_first, 1)
+    assert decoded_non_first is not None
+    assert decoded_non_first.protocol == "OTHER"
+
+    udp = _udp(1234, 53, _dns_query("ext.example"))
+    hop_by_hop = struct.pack("!BB", 17, 0) + b"\x00" * 6
+    ipv6_ext = _eth(_ipv6("2001:db8::1", "2001:db8::2", 0, hop_by_hop + udp), ethertype=0x86DD)
+    decoded_ext = decode_packet(ipv6_ext, 1)
+    assert decoded_ext is not None
+    assert decoded_ext.protocol == "UDP"
+    assert decoded_ext.dns_query == "ext.example"
+    assert decoded_ext.fragmented is False
+
+    frag_header = struct.pack("!BBH", 17, 0, 0x0008) + b"\x00" * 4
+    ipv6_frag = _eth(
+        _ipv6("2001:db8::1", "2001:db8::2", 44, frag_header + b"\x00" * 8), ethertype=0x86DD
+    )
+    decoded_frag = decode_packet(ipv6_frag, 1)
+    assert decoded_frag is not None
+    assert decoded_frag.protocol == "OTHER"
+    assert decoded_frag.fragmented is True
+
+    first_v6_frag = struct.pack("!BBH", 17, 0, 0x0000) + b"\x00" * 4
+    ipv6_first = _eth(
+        _ipv6("2001:db8::1", "2001:db8::2", 44, first_v6_frag + udp), ethertype=0x86DD
+    )
+    decoded_first = decode_packet(ipv6_first, 1)
+    assert decoded_first is not None
+    assert decoded_first.protocol == "UDP"
+    assert decoded_first.fragmented is True
+    assert decoded_first.dns_query == "ext.example"
+
+
+def test_multi_file_directory_stdin_and_strict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captures = tmp_path / "caps"
+    nested = captures / "nested"
+    nested.mkdir(parents=True)
+    (captures / "demo.pcap").write_bytes(_pcap(_demo_packets()))
+    (nested / "clean.cap").write_bytes(
+        _pcap([_eth(_ipv4("192.0.2.1", "192.0.2.2", 6, _tcp(50000, 443, 0x02)))])
+    )
+    (captures / "notes.txt").write_text("ignore", encoding="utf-8")
+
+    assert main([str(captures)]) == 0
+    out = capsys.readouterr().out
+    assert "== " in out
+    assert "demo.pcap" in out and "clean.cap" in out
+    assert "notes.txt" not in out
+    assert "total captures: 2, total findings:" in out
+
+    assert main([str(captures), "--strict"]) == 2
+    capsys.readouterr()
+
+    assert main([str(captures), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["file_count"] == 2
+    assert data["finding_count"] >= 2
+    assert len(data["files"]) == 2
+
+    bad = captures / "bad.pcapng"
+    bad.write_bytes(b"\x0a\x0d\x0d\x0a" + b"\x00" * 10)
+    assert main([str(captures)]) == 1
+    captured = capsys.readouterr()
+    assert "bad.pcapng" in captured.err
+    assert "truncated pcapng section header" in captured.err
+    bad.unlink()
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert main([str(empty)]) == 1
+    assert "contains no capture files" in capsys.readouterr().err
+
+    stdin = io.BytesIO(_pcap(_demo_packets()))
+    monkeypatch.setattr(sys, "stdin", type("FakeStdin", (), {"buffer": stdin})())
+    assert main(["-", "--json", "--strict"]) == 2
+    stdin_data = json.loads(capsys.readouterr().out)
+    assert stdin_data["file"] == "-"
+    assert stdin_data["packets"] == 7
+
+
+def test_fuzz_mutated_captures_raise_or_parse() -> None:
+    rng = random.Random(1337)
+    seeds = [_pcap(_demo_packets()), _pcapng(_demo_packets())]
+    for seed in seeds:
+        for _ in range(150):
+            mutated = bytearray(seed)
+            for _ in range(rng.randint(1, 5)):
+                mutated[rng.randrange(len(mutated))] = rng.randrange(256)
+            try:
+                capture = parse_capture(bytes(mutated))
+            except PcapError:
+                continue
+            triage = analyze(capture)
+            assert triage.protocol_counts["TCP"] >= 0
+        for size in range(0, 30):
+            with contextlib.suppress(PcapError):
+                parse_capture(seed[:size])
+    for _ in range(300):
+        payload = bytes(rng.randrange(256) for _ in range(rng.randint(0, 80)))
+        with contextlib.suppress(PcapError):
+            parse_capture(payload)

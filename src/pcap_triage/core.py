@@ -22,16 +22,35 @@ LINKTYPE_NAMES: dict[int, str] = {
 }
 
 CLEARTEXT_PORTS: dict[int, str] = {
+    20: "ftp-data",
     21: "ftp",
     23: "telnet",
     25: "smtp",
     80: "http",
     110: "pop3",
     143: "imap",
+    389: "ldap",
+    3306: "mysql",
+    5432: "postgres",
+    6379: "redis",
+    11211: "memcached",
 }
 
 SCAN_PORT_THRESHOLD = 5
+SCAN_HOST_THRESHOLD = 5
 SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
+
+# TCP flag combinations that do not belong to a normal connection setup.
+ANOMALOUS_TCP_FLAGS: dict[int, str] = {
+    0x00: "null",
+    0x01: "fin-only",
+    0x29: "xmas",
+    0x03: "syn-fin",
+    0x06: "syn-rst",
+    0x07: "syn-rst-fin",
+}
+
+IPV6_EXTENSION_HEADERS = frozenset({0, 43, 44, 60, 135, 139, 140})
 
 
 class PcapError(ValueError):
@@ -68,6 +87,7 @@ class DecodedPacket:
     tcp_flags: int
     payload_len: int
     dns_query: str | None
+    fragmented: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,6 +174,7 @@ def _parse_pcapng(data: bytes) -> Capture:
     offset = 0
     endian = "<"
     section_seen = False
+    section_endian = "<"
     interfaces: list[tuple[int, int, int]] = []
     packets: list[RawPacket] = []
     while offset < len(data):
@@ -161,8 +182,6 @@ def _parse_pcapng(data: bytes) -> Capture:
             raise PcapError("truncated pcapng block")
         raw_type = data[offset : offset + 4]
         if raw_type == b"\x0a\x0d\x0d\x0a":
-            if section_seen:
-                raise PcapError("multiple pcapng sections are not supported")
             if len(data) - offset < 28:
                 raise PcapError("truncated pcapng section header")
             bom = data[offset + 8 : offset + 12]
@@ -178,7 +197,11 @@ def _parse_pcapng(data: bytes) -> Capture:
             trailing = struct.unpack(endian + "I", data[offset + total - 4 : offset + total])[0]
             if trailing != total:
                 raise PcapError("pcapng block length mismatch")
-            section_seen = True
+            if not section_seen:
+                section_endian = endian
+                section_seen = True
+            # A new section starts a fresh interface numbering space.
+            interfaces = []
             offset += total
             continue
         if not section_seen:
@@ -260,7 +283,7 @@ def _parse_pcapng(data: bytes) -> Capture:
     carried = sum(len(packet.data) for packet in packets)
     return Capture(
         format_name="pcapng",
-        endian="little" if endian == "<" else "big",
+        endian="little" if section_endian == "<" else "big",
         resolution="pcapng",
         linktypes=names or ("unknown",),
         packets=tuple(packets),
@@ -313,7 +336,45 @@ def _link_payload(data: bytes, linktype: int) -> tuple[int, bytes] | None:
     return None
 
 
-def _decode_ip(data: bytes, ethertype: int) -> tuple[str, str, int, bytes] | None:
+def _decode_ipv6_l4(data: bytes, next_header: int) -> tuple[int, bytes, bool]:
+    """Walk IPv6 extension headers and return (proto, l4, non_first_fragment)."""
+
+    offset = 40
+    fragmented = False
+    # Bound the walk so a crafted chain of headers cannot loop.
+    for _ in range(16):
+        if next_header in IPV6_EXTENSION_HEADERS:
+            if offset + 2 > len(data):
+                return next_header, b"", False
+            following = data[offset]
+            header_len = (data[offset + 1] + 1) * 8
+            if offset + header_len > len(data):
+                return next_header, b"", False
+            if next_header == 44:
+                if header_len < 8:
+                    return following, b"", False
+                frag_field = struct.unpack("!H", data[offset + 2 : offset + 4])[0]
+                if frag_field & 0xFFF8:
+                    return following, b"", True
+                fragmented = True
+            offset += header_len
+            next_header = following
+            continue
+        if next_header == 51:  # Authentication Header
+            if offset + 2 > len(data):
+                return next_header, b"", False
+            following = data[offset]
+            header_len = (data[offset + 1] + 2) * 4
+            if offset + header_len > len(data):
+                return next_header, b"", False
+            offset += header_len
+            next_header = following
+            continue
+        break
+    return next_header, data[offset:], fragmented
+
+
+def _decode_ip(data: bytes, ethertype: int) -> tuple[str, str, int, bytes, bool] | None:
     if ethertype == 0x0800:
         if len(data) < 20 or data[0] >> 4 != 4:
             return None
@@ -326,11 +387,15 @@ def _decode_ip(data: bytes, ethertype: int) -> tuple[str, str, int, bytes] | Non
         if total_len < ihl:
             return None
         flags_frag = struct.unpack("!H", data[6:8])[0]
+        frag_offset = flags_frag & 0x1FFF
+        more_fragments = bool(flags_frag & 0x2000)
         proto = data[9]
         src = socket.inet_ntop(socket.AF_INET, data[12:16])
         dst = socket.inet_ntop(socket.AF_INET, data[16:20])
-        l4 = b"" if flags_frag & 0x1FFF else data[ihl:total_len]
-        return src, dst, proto, l4
+        fragmented = frag_offset != 0 or more_fragments
+        # Non-first fragments carry no transport header.
+        l4 = data[ihl:total_len] if frag_offset == 0 else b""
+        return src, dst, proto, l4, fragmented
     if ethertype == 0x86DD:
         if len(data) < 40 or data[0] >> 4 != 6:
             return None
@@ -338,7 +403,8 @@ def _decode_ip(data: bytes, ethertype: int) -> tuple[str, str, int, bytes] | Non
         end = min(len(data), 40 + payload_len) if payload_len else len(data)
         src = socket.inet_ntop(socket.AF_INET6, data[8:24])
         dst = socket.inet_ntop(socket.AF_INET6, data[24:40])
-        return src, dst, data[6], data[40:end]
+        proto, l4, fragmented = _decode_ipv6_l4(data[:end], data[6])
+        return src, dst, proto, l4, fragmented
     return None
 
 
@@ -378,27 +444,29 @@ def decode_packet(data: bytes, linktype: int) -> DecodedPacket | None:
     net = _decode_ip(payload, ethertype)
     if net is None:
         return None
-    src, dst, proto, l4 = net
+    src, dst, proto, l4, fragmented = net
     if proto == 6:
         if len(l4) < 20:
-            return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None)
+            return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None, fragmented)
         sport, dport = struct.unpack("!HH", l4[:4])
         doff = (l4[12] >> 4) * 4
         if doff < 20 or doff > len(l4):
-            return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None)
+            return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None, fragmented)
         flags = l4[13]
         payload_len = len(l4) - doff
-        return DecodedPacket(src, dst, "TCP", sport, dport, flags, payload_len, None)
+        return DecodedPacket(src, dst, "TCP", sport, dport, flags, payload_len, None, fragmented)
     if proto == 17:
         if len(l4) < 8:
-            return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None)
+            return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None, fragmented)
         sport, dport, udp_len = struct.unpack("!HHH", l4[:6])
         payload = l4[8 : min(len(l4), udp_len)] if udp_len >= 8 else b""
         query = _dns_query(payload) if sport == 53 or dport == 53 else None
-        return DecodedPacket(src, dst, "UDP", sport, dport, 0, len(payload), query)
+        return DecodedPacket(src, dst, "UDP", sport, dport, 0, len(payload), query, fragmented)
     if proto == 1:
-        return DecodedPacket(src, dst, "ICMP", None, None, 0, 0, None)
-    return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None)
+        return DecodedPacket(src, dst, "ICMP", None, None, 0, 0, None, fragmented)
+    if proto == 58:
+        return DecodedPacket(src, dst, "ICMP", None, None, 0, 0, None, fragmented)
+    return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None, fragmented)
 
 
 def _port_key(port: int | None) -> int:
@@ -411,6 +479,9 @@ def analyze(capture: Capture) -> Triage:
     flows: dict[tuple[str, str, int | None, str, int | None], list[int]] = {}
     dns_queries: set[str] = set()
     syn_ports: dict[tuple[str, str], set[int]] = {}
+    sweep_targets: dict[tuple[str, int], set[str]] = {}
+    flag_anomalies: dict[tuple[str, str], set[str]] = {}
+    fragmented_packets = 0
     cleartext: set[str] = set()
     for packet in capture.packets:
         decoded = decode_packet(packet.data, packet.linktype)
@@ -418,6 +489,8 @@ def analyze(capture: Capture) -> Triage:
             counts["OTHER"] += 1
             continue
         counts[decoded.protocol] += 1
+        if decoded.fragmented:
+            fragmented_packets += 1
         key = (
             decoded.protocol,
             decoded.src,
@@ -431,12 +504,15 @@ def analyze(capture: Capture) -> Triage:
         if decoded.dns_query:
             dns_queries.add(decoded.dns_query)
         if decoded.protocol == "TCP":
-            if (
-                (decoded.tcp_flags & 0x02)
-                and not (decoded.tcp_flags & 0x10)
-                and decoded.dport is not None
-            ):
+            syn_only = bool(decoded.tcp_flags & 0x02) and not bool(decoded.tcp_flags & 0x10)
+            if syn_only and decoded.dport is not None:
                 syn_ports.setdefault((decoded.src, decoded.dst), set()).add(decoded.dport)
+                if decoded.payload_len == 0:
+                    sweep_targets.setdefault((decoded.src, decoded.dport), set()).add(decoded.dst)
+            if decoded.payload_len == 0 and decoded.tcp_flags in ANOMALOUS_TCP_FLAGS:
+                flag_anomalies.setdefault((decoded.src, decoded.dst), set()).add(
+                    ANOMALOUS_TCP_FLAGS[decoded.tcp_flags]
+                )
             if decoded.payload_len > 0:
                 for port in (decoded.dport, decoded.sport):
                     if port in CLEARTEXT_PORTS:
@@ -455,6 +531,39 @@ def analyze(capture: Capture) -> Triage:
                     f"TCP SYN scan pattern: {src} sent SYN to {len(ports)} ports "
                     f"on {dst} ({port_list})"
                 ),
+            )
+        )
+    sweep_items = sorted(
+        sweep_targets.items(), key=lambda item: (item[0][0], _port_key(item[0][1]))
+    )
+    for (src, port), targets in sweep_items:
+        if len(targets) < SCAN_HOST_THRESHOLD:
+            continue
+        severity = "high" if len(targets) >= 20 else "medium"
+        finding_list.append(
+            Finding(
+                code="tcp-host-sweep",
+                severity=severity,
+                message=(
+                    f"TCP host sweep pattern: {src} sent SYN to port {port} on {len(targets)} hosts"
+                ),
+            )
+        )
+    for (src, dst), flags in sorted(flag_anomalies.items()):
+        labels = ", ".join(sorted(flags))
+        finding_list.append(
+            Finding(
+                code="tcp-flag-anomaly",
+                severity="medium",
+                message=f"TCP flag anomaly from {src} to {dst}: {labels} packets without payload",
+            )
+        )
+    if fragmented_packets:
+        finding_list.append(
+            Finding(
+                code="ip-fragmentation",
+                severity="low",
+                message=f"{fragmented_packets} fragmented IP packets observed",
             )
         )
     for service in sorted(cleartext):
