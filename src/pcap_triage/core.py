@@ -38,6 +38,16 @@ CLEARTEXT_PORTS: dict[int, str] = {
 
 SCAN_PORT_THRESHOLD = 5
 SCAN_HOST_THRESHOLD = 5
+HTTP_METHODS = (
+    b"GET ",
+    b"POST ",
+    b"HEAD ",
+    b"PUT ",
+    b"DELETE ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"CONNECT ",
+)
 SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
 
 # TCP flag combinations that do not belong to a normal connection setup.
@@ -88,6 +98,7 @@ class DecodedPacket:
     payload_len: int
     dns_query: str | None
     fragmented: bool = False
+    http_request: bool = False
 
 
 @dataclass(frozen=True)
@@ -305,6 +316,21 @@ def parse_capture(data: bytes) -> Capture:
 
 
 def _link_payload(data: bytes, linktype: int) -> tuple[int, bytes] | None:
+    if linktype in {0, 108}:
+        if len(data) < 4:
+            return None
+        family = struct.unpack("<I", data[:4])[0]
+        if family not in {2, 10, 24, 28, 30}:
+            family = struct.unpack(">I", data[:4])[0]
+        if family == 2:
+            return 0x0800, data[4:]
+        if family in {10, 24, 28, 30}:
+            return 0x86DD, data[4:]
+        return None
+    if linktype == 276:
+        if len(data) < 20:
+            return None
+        return struct.unpack("!H", data[:2])[0], data[20:]
     if linktype == 1:
         if len(data) < 14:
             return None
@@ -454,7 +480,10 @@ def decode_packet(data: bytes, linktype: int) -> DecodedPacket | None:
             return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None, fragmented)
         flags = l4[13]
         payload_len = len(l4) - doff
-        return DecodedPacket(src, dst, "TCP", sport, dport, flags, payload_len, None, fragmented)
+        http_request = l4[doff : doff + 12].startswith(HTTP_METHODS)
+        return DecodedPacket(
+            src, dst, "TCP", sport, dport, flags, payload_len, None, fragmented, http_request
+        )
     if proto == 17:
         if len(l4) < 8:
             return DecodedPacket(src, dst, "OTHER", None, None, 0, 0, None, fragmented)
@@ -483,6 +512,8 @@ def analyze(capture: Capture) -> Triage:
     flag_anomalies: dict[tuple[str, str], set[str]] = {}
     fragmented_packets = 0
     cleartext: set[str] = set()
+    http_requests = 0
+    suspicious_dns: set[str] = set()
     for packet in capture.packets:
         decoded = decode_packet(packet.data, packet.linktype)
         if decoded is None:
@@ -503,6 +534,15 @@ def analyze(capture: Capture) -> Triage:
         stats[1] += decoded.payload_len
         if decoded.dns_query:
             dns_queries.add(decoded.dns_query)
+            dns_labels = decoded.dns_query.split(".")
+            if (
+                len(decoded.dns_query) > 120
+                or max(map(len, dns_labels), default=0) > 50
+                or len(dns_labels) >= 7
+            ):
+                suspicious_dns.add(decoded.dns_query)
+        if decoded.http_request:
+            http_requests += 1
         if decoded.protocol == "TCP":
             syn_only = bool(decoded.tcp_flags & 0x02) and not bool(decoded.tcp_flags & 0x10)
             if syn_only and decoded.dport is not None:
@@ -572,6 +612,22 @@ def analyze(capture: Capture) -> Triage:
                 code="cleartext",
                 severity="low",
                 message=f"cleartext {service} protocol traffic observed",
+            )
+        )
+    if http_requests:
+        finding_list.append(
+            Finding(
+                code="cleartext-http",
+                severity="low",
+                message=f"{http_requests} cleartext HTTP request(s) observed",
+            )
+        )
+    for query in sorted(suspicious_dns):
+        finding_list.append(
+            Finding(
+                code="dns-suspicious-query",
+                severity="medium",
+                message=f"DNS query with long or deeply nested labels: {query[:80]}",
             )
         )
     finding_list.sort(key=lambda item: (SEVERITY_RANK[item.severity], item.code, item.message))

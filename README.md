@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `pcap-triage` reads classic PCAP and PCAPNG captures offline and prints a
 compact triage view: format, packet and byte counts, protocol counts, flows,
@@ -115,6 +115,21 @@ cat demo.pcap | pcap-triage - --strict
 
 Findings are sorted by severity, then code, then message.
 
+## 0.3.0 additions
+
+- Link-layer decoding for BSD loopback (`DLT_NULL`, linktype 0 and 108, both
+  byte orders) and Linux cooked v2 (`SLL2`, linktype 276) in addition to
+  Ethernet, SLL, raw IP, IPv4 and IPv6.
+- New finding `cleartext-http` when a TCP payload starts with an HTTP method
+  (`GET`, `POST`, `PUT`, `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `CONNECT`).
+- New finding `dns-suspicious-query` when a DNS question name exceeds 120
+  characters, has a label longer than 50 characters, or has seven or more
+  labels.
+
+```sh
+pcap-triage capture.pcapng --json | grep -E 'cleartext-http|dns-suspicious'
+```
+
 ## Limits
 
 - This is a passive file reader. It does not capture live traffic, follow TCP
@@ -148,6 +163,10 @@ Findings are sorted by severity, then code, then message.
   intelligence feeds, or score risk beyond the fixed findings above.
 - `--strict` returns status 2 for any finding, including low-severity ones.
   It returns 0 for parsed captures with no findings and 1 for input errors.
+
+- - HTTP and DNS checks inspect only the first captured payload bytes; they are
+  heuristics, not a full HTTP or DNS parser, and encrypted traffic is not
+  inspected.
 
 ## Development
 

@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- Added BSD loopback (linktypes 0 and 108, both byte orders) and Linux cooked
+  v2 (`SLL2`, linktype 276) link-layer decoding.
+- Added `cleartext-http` for TCP payloads that start with an HTTP method and
+  `dns-suspicious-query` for long, deep or oversized-label DNS questions.
+- New regression tests for the link types, HTTP detection, DNS heuristic and
+  short/truncated inputs.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
